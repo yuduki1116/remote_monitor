@@ -282,7 +282,10 @@ class MainForm : Form
                     BinaryPrimitives.ReadSingleBigEndian(buf.AsSpan(11)), rect);
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            SetStatus("イベント受信エラー: " + ex.Message);
+        }
     }
 }
 

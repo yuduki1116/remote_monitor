@@ -74,7 +74,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val latch = CountDownLatch(1)
         videoW = w; videoH = h
         runOnUiThread { msg.visibility = View.GONE; applyLayout(); latch.countDown() }
-        latch.await()
+        if (!latch.await(5, java.util.concurrent.TimeUnit.SECONDS)) return // UIスレッド待機にタイムアウト
         var wait = 0
         while (!surfaceReady && wait++ < 100) Thread.sleep(30)
         val f = MediaFormat.createVideoFormat("video/avc", w, h)
@@ -109,28 +109,35 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         try { server = LocalServerSocket("vmonitor") } catch (e: IOException) { return }
         while (running) {
             val s: LocalSocket = try { server!!.accept() } catch (e: IOException) { break }
+            try { s.setSoTimeout(8000) } catch (_: IOException) {} // 受信タイムアウト(8秒)。一時的な送信停止で切断しない
             out = DataOutputStream(BufferedOutputStream(s.outputStream))
             var pts = 0L
             try {
                 val inp = DataInputStream(BufferedInputStream(s.inputStream, 1 shl 16))
-                while (true) {
-                    val n = inp.readInt()
-                    val type = inp.readUnsignedByte()
-                    val buf = ByteArray(n - 1)
-                    inp.readFully(buf)
-                    if (type == 1) {
-                        val bb = ByteBuffer.wrap(buf)
-                        stopDecoder()
-                        startDecoder(bb.int, bb.int)
-                    } else if (type == 0) {
-                        val c = codec ?: continue
-                        val idx = c.dequeueInputBuffer(20_000)
-                        if (idx >= 0) {
-                            val ib = c.getInputBuffer(idx)!!
-                            ib.clear(); ib.put(buf)
-                            c.queueInputBuffer(idx, 0, buf.size, pts, 0)
-                            pts += 16_666
+                while (running) {
+                    try {
+                        val n = inp.readInt()
+                        if (n < 2 || n > 1 << 20) continue // 壊れた長さはスキップ
+                        val type = inp.readUnsignedByte()
+                        val buf = ByteArray(n - 1)
+                        inp.readFully(buf)
+                        if (type == 1) {
+                            val bb = ByteBuffer.wrap(buf)
+                            stopDecoder()
+                            startDecoder(bb.int, bb.int)
+                        } else if (type == 0) {
+                            val c = codec ?: continue
+                            val idx = c.dequeueInputBuffer(20_000)
+                            if (idx >= 0) {
+                                val ib = c.getInputBuffer(idx)!!
+                                ib.clear(); ib.put(buf)
+                                c.queueInputBuffer(idx, 0, buf.size, pts, 0)
+                                pts += 16_666
+                            }
                         }
+                    } catch (e: java.net.SocketTimeoutException) {
+                        // 一時的なデータ停止 - 継続して再度読み込み
+                        continue
                     }
                 }
             } catch (_: Exception) {
