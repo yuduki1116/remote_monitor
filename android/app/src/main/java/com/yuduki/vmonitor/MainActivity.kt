@@ -14,6 +14,7 @@ import java.io.*
 import java.nio.ByteBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 class MainActivity : Activity(), SurfaceHolder.Callback {
@@ -74,7 +75,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val latch = CountDownLatch(1)
         videoW = w; videoH = h
         runOnUiThread { msg.visibility = View.GONE; applyLayout(); latch.countDown() }
-        if (!latch.await(5, java.util.concurrent.TimeUnit.SECONDS)) return // UIスレッド待機にタイムアウト
+        if (!latch.await(5, TimeUnit.SECONDS)) return // UIスレッド待機にタイムアウト
         var wait = 0
         while (!surfaceReady && wait++ < 100) Thread.sleep(30)
         val f = MediaFormat.createVideoFormat("video/avc", w, h)
