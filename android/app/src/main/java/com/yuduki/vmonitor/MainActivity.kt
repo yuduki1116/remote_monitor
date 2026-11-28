@@ -118,7 +118,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 while (running) {
                     try {
                         val n = inp.readInt()
-                        if (n < 2 || n > 1 << 20) continue // 壊れた長さはスキップ
+                        if (n < 2 || n > (1 shl 20)) { continue }
                         val type = inp.readUnsignedByte()
                         val buf = ByteArray(n - 1)
                         inp.readFully(buf)
