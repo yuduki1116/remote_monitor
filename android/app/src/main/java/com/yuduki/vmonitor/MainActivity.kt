@@ -1,18 +1,12 @@
 package com.yuduki.vmonitor
 
 import android.app.Activity
-import android.app.PendingIntent
-import android.content.BroadcastReceiver
-import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
 import android.graphics.Color
-import android.hardware.usb.UsbAccessory
-import android.hardware.usb.UsbManager
 import android.media.MediaCodec
 import android.media.MediaFormat
+import android.net.LocalServerSocket
+import android.net.LocalSocket
 import android.os.Bundle
-import android.os.ParcelFileDescriptor
 import android.view.*
 import android.widget.FrameLayout
 import android.widget.TextView
@@ -22,40 +16,27 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 
-// USB Accessory(AOA)でPCと直接通信。TCP/UDP/adbは使いません。
 class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var root: FrameLayout
     private lateinit var sv: SurfaceView
     private lateinit var msg: TextView
-    private lateinit var usb: UsbManager
+    private var server: LocalServerSocket? = null
     @Volatile private var out: DataOutputStream? = null
-    @Volatile private var session = false
+    @Volatile private var running = true
     @Volatile private var surfaceReady = false
     @Volatile private var videoW = 0
     @Volatile private var videoH = 0
     @Volatile private var codec: MediaCodec? = null
-    private var pfd: ParcelFileDescriptor? = null
     private val writer = Executors.newSingleThreadExecutor()
-    private val ACTION_PERM = "com.yuduki.vmonitor.USB_PERMISSION"
-
-    private val permReceiver = object : BroadcastReceiver() {
-        override fun onReceive(c: Context, i: Intent) {
-            if (i.action == ACTION_PERM && i.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
-                val a = i.getParcelableExtra(UsbManager.EXTRA_ACCESSORY, UsbAccessory::class.java)
-                if (a != null) openAccessory(a)
-            }
-        }
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        usb = getSystemService(UsbManager::class.java)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         sv = SurfaceView(this)
         root.addView(sv, FrameLayout.LayoutParams(-1, -1))
         msg = TextView(this).apply {
-            text = "PCとUSBでつないでください"; setTextColor(Color.GRAY); textSize = 20f; gravity = Gravity.CENTER
+            text = "PCの接続をお待ちしています"; setTextColor(Color.GRAY); textSize = 20f; gravity = Gravity.CENTER
         }
         root.addView(msg, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)
@@ -66,54 +47,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         sv.holder.addCallback(this)
         sv.setOnTouchListener { v, e -> sendTouch(e, v.width.toFloat(), v.height.toFloat()); true }
         root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> if (videoW > 0) applyLayout() }
-        registerReceiver(permReceiver, IntentFilter(ACTION_PERM), Context.RECEIVER_NOT_EXPORTED)
-        handleIntent(intent)
-    }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        handleIntent(intent)
-    }
-
-    override fun onResume() {
-        super.onResume()
-        if (!session) usb.accessoryList?.firstOrNull()?.let { tryOpen(it) }
+        thread(isDaemon = true) { serve() }
     }
 
     override fun onDestroy() {
-        try { unregisterReceiver(permReceiver) } catch (_: Exception) {}
-        try { pfd?.close() } catch (_: IOException) {}
+        running = false
         stopDecoder()
+        try { server?.close() } catch (_: IOException) {}
         super.onDestroy()
-    }
-
-    private fun handleIntent(i: Intent?) {
-        if (i?.action == UsbManager.ACTION_USB_ACCESSORY_ATTACHED) {
-            i.getParcelableExtra(UsbManager.EXTRA_ACCESSORY, UsbAccessory::class.java)?.let { tryOpen(it) }
-        }
-    }
-
-    private fun tryOpen(a: UsbAccessory) {
-        if (session) return
-        if (usb.hasPermission(a)) {
-            openAccessory(a)
-        } else {
-            val pi = PendingIntent.getBroadcast(
-                this, 0, Intent(ACTION_PERM).setPackage(packageName),
-                PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-            )
-            usb.requestPermission(a, pi)
-        }
-    }
-
-    @Synchronized
-    private fun openAccessory(a: UsbAccessory) {
-        if (session) return
-        val fd = usb.openAccessory(a) ?: return
-        pfd = fd
-        session = true
-        thread(isDaemon = true) { runSession(fd) }
     }
 
     override fun surfaceCreated(h: SurfaceHolder) { surfaceReady = true }
@@ -125,7 +66,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val rw = root.width; val rh = root.height
         if (rw == 0 || rh == 0 || videoW == 0) return
         val s = minOf(rw.toFloat() / videoW, rh.toFloat() / videoH)
-        sv.layoutParams = FrameLayout.LayoutParams((videoW * s).toInt(), (videoH * s).toInt(), Gravity.CENTER)
+        val lp = FrameLayout.LayoutParams((videoW * s).toInt(), (videoH * s).toInt(), Gravity.CENTER)
+        sv.layoutParams = lp
     }
 
     private fun startDecoder(w: Int, h: Int) {
@@ -163,38 +105,40 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     // 受信: [len(4,BE)][type(1)][payload]  type0=H.264 1フレーム(Annex-B), type1=初期化(width int, height int)
-    private fun runSession(fd: ParcelFileDescriptor) {
-        var pts = 0L
-        try {
-            val inp = DataInputStream(BufferedInputStream(FileInputStream(fd.fileDescriptor), 16384))
-            out = DataOutputStream(BufferedOutputStream(FileOutputStream(fd.fileDescriptor), 16384))
-            while (true) {
-                val n = inp.readInt()
-                val type = inp.readUnsignedByte()
-                val buf = ByteArray(n - 1)
-                inp.readFully(buf)
-                if (type == 1) {
-                    val bb = ByteBuffer.wrap(buf)
-                    stopDecoder()
-                    startDecoder(bb.int, bb.int)
-                } else if (type == 0) {
-                    val c = codec ?: continue
-                    val idx = c.dequeueInputBuffer(20_000)
-                    if (idx >= 0) {
-                        val ib = c.getInputBuffer(idx)!!
-                        ib.clear(); ib.put(buf)
-                        c.queueInputBuffer(idx, 0, buf.size, pts, 0)
-                        pts += 16_666
+    private fun serve() {
+        try { server = LocalServerSocket("vmonitor") } catch (e: IOException) { return }
+        while (running) {
+            val s: LocalSocket = try { server!!.accept() } catch (e: IOException) { break }
+            out = DataOutputStream(BufferedOutputStream(s.outputStream))
+            var pts = 0L
+            try {
+                val inp = DataInputStream(BufferedInputStream(s.inputStream, 1 shl 16))
+                while (true) {
+                    val n = inp.readInt()
+                    val type = inp.readUnsignedByte()
+                    val buf = ByteArray(n - 1)
+                    inp.readFully(buf)
+                    if (type == 1) {
+                        val bb = ByteBuffer.wrap(buf)
+                        stopDecoder()
+                        startDecoder(bb.int, bb.int)
+                    } else if (type == 0) {
+                        val c = codec ?: continue
+                        val idx = c.dequeueInputBuffer(20_000)
+                        if (idx >= 0) {
+                            val ib = c.getInputBuffer(idx)!!
+                            ib.clear(); ib.put(buf)
+                            c.queueInputBuffer(idx, 0, buf.size, pts, 0)
+                            pts += 16_666
+                        }
                     }
                 }
+            } catch (_: Exception) {
+            } finally {
+                out = null
+                try { s.close() } catch (_: IOException) {}
+                stopDecoder()
             }
-        } catch (_: Exception) {
-        } finally {
-            out = null
-            try { fd.close() } catch (_: IOException) {}
-            pfd = null
-            stopDecoder()
-            session = false
         }
     }
 

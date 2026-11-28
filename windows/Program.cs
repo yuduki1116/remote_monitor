@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -64,7 +65,6 @@ class MainForm : Form
     readonly Button refresh = new() { Text = "モニター一覧を更新", Width = 240 };
     readonly Button inst = new() { Text = "Androidアプリをインストール", Width = 240 };
     readonly Button drv = new() { Text = "仮想ディスプレイドライバーをインストール", Width = 300 };
-    readonly Button zad = new() { Text = "Zadigを起動 (WinUSB設定)", Width = 300 };
     readonly Label status = new() { AutoSize = true, MaximumSize = new Size(340, 0), Text = "待機中です" };
     volatile bool running;
     Process? proc;
@@ -74,7 +74,7 @@ class MainForm : Form
     public MainForm()
     {
         Text = "VMonitor";
-        ClientSize = new Size(380, 560);
+        ClientSize = new Size(380, 470);
         var p = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, Padding = new Padding(12), WrapContents = false, AutoScroll = true };
         p.Controls.Add(new Label { Text = "送信するモニター", AutoSize = true });
         p.Controls.Add(cmb);
@@ -86,7 +86,6 @@ class MainForm : Form
         p.Controls.Add(btn);
         p.Controls.Add(inst);
         p.Controls.Add(drv);
-        p.Controls.Add(zad);
         p.Controls.Add(status);
         Controls.Add(p);
         RefreshList();
@@ -120,15 +119,6 @@ class MainForm : Form
                 }
                 catch { SetStatus("キャンセルされました"); }
             });
-        };
-        zad.Click += (_, _) =>
-        {
-            try
-            {
-                Process.Start(new ProcessStartInfo(AppFile("zadig.exe"), "") { UseShellExecute = true, Verb = "runas" });
-                status.Text = "Zadig: Options > List All Devices で、タブレット(または Android Accessory Interface 18D1:2D00)を選び、WinUSBを入れてください";
-            }
-            catch { status.Text = "Zadigを起動できませんでした"; }
         };
         FormClosing += (_, _) => { running = false; try { proc?.Kill(true); } catch { } };
     }
@@ -205,27 +195,47 @@ class MainForm : Form
         return null;
     }
 
-    void Send(Aoa usb, byte type, byte[] data, int off, int n)
+    TcpClient? ConnectAdb()
+    {
+        for (int i = 0; i < 20 && running; i++)
+        {
+            Thread.Sleep(500);
+            var c = new TcpClient();
+            try
+            {
+                c.Connect("127.0.0.1", 27183); // adbのUSBトンネル(PC内ループバックのみ)
+                Thread.Sleep(200);
+                if (!(c.Client.Poll(0, SelectMode.SelectRead) && c.Available == 0)) return c;
+            }
+            catch { }
+            c.Close();
+        }
+        return null;
+    }
+
+    void Send(NetworkStream ns, byte type, byte[] data, int off, int n)
     {
         if (msgBuf.Length < n + 5) msgBuf = new byte[Math.Max(msgBuf.Length * 2, n + 5)];
         BinaryPrimitives.WriteInt32BigEndian(msgBuf, n + 1);
         msgBuf[4] = type;
         Buffer.BlockCopy(data, off, msgBuf, 5, n);
-        if (!usb.Write(msgBuf, n + 5)) throw new IOException("USBが切断されました");
+        ns.Write(msgBuf, 0, n + 5);
     }
 
     void Run(DxgiOut o, int fpsV, int mbpsV)
     {
         running = true;
-        Aoa? usb = null;
         try
         {
-            SetStatus("USBのタブレットを探しています…");
-            usb = Aoa.Open(SetStatus, () => running);
-            if (usb == null) return;
-            var u = usb;
+            SetStatus("adbに接続しています…");
+            Adb("forward tcp:27183 localabstract:vmonitor");
+            Adb("shell am start -n com.yuduki.vmonitor/.MainActivity");
+            var cli = ConnectAdb();
+            if (cli == null) { SetStatus("接続できませんでした。USBデバッグとアプリをご確認ください"); return; }
+            cli.NoDelay = true;
+            using var ns = cli.GetStream();
             var rect = o.Rect;
-            new Thread(() => ReadEvents(u, rect)) { IsBackground = true }.Start();
+            new Thread(() => ReadEvents(ns, rect)) { IsBackground = true }.Start();
 
             SetStatus("エンコーダーを起動しています…");
             var enc = StartEncoder(o, fpsV, mbpsV, out var errs);
@@ -238,10 +248,10 @@ class MainForm : Form
             var init = new byte[8];
             BinaryPrimitives.WriteInt32BigEndian(init, rect.Width & ~1);
             BinaryPrimitives.WriteInt32BigEndian(init.AsSpan(4), rect.Height & ~1);
-            Send(u, 1, init, 0, 8);
+            Send(ns, 1, init, 0, 8);
             SetStatus($"配信中です ({enc.Name})");
 
-            var sp = new AuSplitter((b, off, n) => Send(u, 0, b, off, n));
+            var sp = new AuSplitter((b, off, n) => Send(ns, 0, b, off, n));
             sp.Feed(enc.First, enc.N);
             var chunk = new byte[1 << 16];
             int r;
@@ -253,36 +263,23 @@ class MainForm : Form
         {
             running = false;
             try { proc?.Kill(true); } catch { }
-            Thread.Sleep(300);
-            usb?.Dispose();
             if (IsHandleCreated) BeginInvoke(() => btn.Text = "開始");
         }
     }
 
-    // タブレットからのタッチ/ペンイベント(15バイト固定)を受け取ってWindowsに注入
-    void ReadEvents(Aoa usb, Rectangle rect)
+    void ReadEvents(NetworkStream ns, Rectangle rect)
     {
-        var rb = new byte[4096];
-        var acc = new byte[8192];
-        int len = 0;
+        var buf = new byte[15];
         try
         {
-            while (running && usb.Read(rb, out int got))
+            while (running)
             {
-                if (got <= 0) continue;
-                if (len + got > acc.Length) len = 0;
-                Buffer.BlockCopy(rb, 0, acc, len, got);
-                len += got;
-                int p = 0;
-                while (len - p >= 15)
-                {
-                    Inj.Send(acc[p], acc[p + 1], acc[p + 2],
-                        BinaryPrimitives.ReadSingleBigEndian(acc.AsSpan(p + 3)),
-                        BinaryPrimitives.ReadSingleBigEndian(acc.AsSpan(p + 7)),
-                        BinaryPrimitives.ReadSingleBigEndian(acc.AsSpan(p + 11)), rect);
-                    p += 15;
-                }
-                if (p > 0) { Buffer.BlockCopy(acc, p, acc, 0, len - p); len -= p; }
+                int got = 0;
+                while (got < 15) { int n = ns.Read(buf, got, 15 - got); if (n <= 0) return; got += n; }
+                Inj.Send(buf[0], buf[1], buf[2],
+                    BinaryPrimitives.ReadSingleBigEndian(buf.AsSpan(3)),
+                    BinaryPrimitives.ReadSingleBigEndian(buf.AsSpan(7)),
+                    BinaryPrimitives.ReadSingleBigEndian(buf.AsSpan(11)), rect);
             }
         }
         catch { }
